@@ -74,7 +74,7 @@ Make the experimental path reliable enough to stop calling it scary.
       first known Linux TouchID implementation (2016-17 TouchBar, T1 chip)
 - [ ] TouchID on T2 — Boyd testing next; same Secure Enclave family, hardened
 - [ ] TouchID on M-series — contingent on SEP firmware research; no public
-      path exists yet. See [SUPPORT.md](../SUPPORT.md#touchid-status) for
+      path exists yet. See [SUPPORT.md](https://github.com/michaelmonetized/asahi-installer/blob/main/SUPPORT.md#touchid-status) for
       status per chip family.
 - [~] **SEP research program** — omnux-gpu #10 tracker; evidence collector
       live in omnux-report (sep/ section); attack-surface doc #11, T2

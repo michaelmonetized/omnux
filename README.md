@@ -32,7 +32,7 @@ Heavyweight code lives in focused components, pinned here by submodule:
 | Distro packages | [`pkgs/`](pkgs) | PKGBUILDs incl. `linux-omnux`, `omnux` branch |
 | GPU driver attempt | [`gpu/`](gpu) | MIT clean-room M3 GPU project |
 | Live USB image | [`omarchy-mx-mac-iso`](https://github.com/michaelmonetized/omarchy-mx-mac-iso) | Bootable rescue/install stick: Omarchy Quattro rootfs, plan-gated installer (see [PROGRESS](docs/PROGRESS.md)) |
-| Landing page source | [`pages/`](pages) | GitHub Pages site |
+| Landing page | [asahi-installer (GitHub Pages)](https://michaelmonetized.github.io/asahi-installer/) | GitHub Pages site (hosted in `asahi-installer`) |
 
 Dated work log: [docs/PROGRESS.md](docs/PROGRESS.md).
 

@@ -10,7 +10,7 @@
 | `pkgs/` | Empty directory (submodule). |
 | `gpu/` | Empty directory (submodule → `omnux-gpu`, itself research-only). |
 | `docs/` | Present — GOAL / ROADMAP / PROGRESS / STEERING. |
-| `pages/` | Referenced in README; may be absent from this checkout. |
+| Landing page | Hosted from `asahi-installer` (GitHub Pages), not a directory in this umbrella checkout. |
 
 ## Honest claims
 
