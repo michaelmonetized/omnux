@@ -171,23 +171,13 @@ run_stage() {
   printf -- '--- [ci-local] %s OK (%ds) ---\n' "$label" "$elapsed"
 }
 
-# Discover 160000 submodule gitlink paths so find/gitleaks NEVER descend into submodule trees.
-declare -a SUBMODULE_PATHS=()
-while IFS= read -r sub_path; do
-  [[ -n "$sub_path" ]] && SUBMODULE_PATHS+=("$sub_path")
-done < <(git ls-files --stage | awk '$1 == "160000" { print $4 }' | sort -u)
-
-declare -a FIND_PRUNE=(-path './.git')
-for sp in "${SUBMODULE_PATHS[@]+"${SUBMODULE_PATHS[@]}"}"; do
-  FIND_PRUNE+=(-o -path "./$sp")
-done
-
-collect_superproject_files() {
-  local out_nul="$1"
-  python3 -B - "$out_nul" <<'PY'
+# Collect superproject file list and 160000 submodule gitlink paths once.
+SUPERPROJECT_FILES_NUL="$CI_WORK/files.nul"
+SUBMODULE_PATHS_FILE="$CI_WORK/submodules.txt"
+python3 -B - "$SUPERPROJECT_FILES_NUL" "$SUBMODULE_PATHS_FILE" <<'PY'
 import os, subprocess, sys
 
-out_path = sys.argv[1]
+files_out, subs_out = sys.argv[1], sys.argv[2]
 stage_out = subprocess.check_output(["git", "ls-files", "-z", "--stage"])
 gitlinks = set()
 for rec in stage_out.split(b"\0"):
@@ -196,6 +186,10 @@ for rec in stage_out.split(b"\0"):
     meta, _, path = rec.partition(b"\t")
     if meta.startswith(b"160000 "):
         gitlinks.add(os.fsdecode(path))
+
+with open(subs_out, "w", encoding="utf-8") as f:
+    for p in sorted(gitlinks):
+        f.write(p + "\n")
 
 raw = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
 files = []
@@ -208,67 +202,100 @@ for item in raw.split(b"\0"):
     if os.path.isfile(rel) and not os.path.islink(rel):
         files.append(rel)
 
-with open(out_path, "wb") as f:
+with open(files_out, "wb") as f:
     for p in sorted(set(files)):
         f.write(os.fsencode(p) + b"\0")
 PY
-}
+
+declare -a SUBMODULE_PATHS=()
+while IFS= read -r sub_path; do
+  [[ -n "$sub_path" ]] && SUBMODULE_PATHS+=("$sub_path")
+done < "$SUBMODULE_PATHS_FILE"
 
 stage_hygiene() {
-  local links junk overrides
-  links="$(find . \( "${FIND_PRUNE[@]}" \) -prune -o -type l -print)"
-  [[ -z "$links" ]] || { printf 'Symlinks forbidden in superproject:\n%s\n' "$links" >&2; return 1; }
+  python3 -B - "$SUPERPROJECT_FILES_NUL" "$SUBMODULE_PATHS_FILE" <<'PY'
+import fnmatch, os, re, sys
 
-  junk="$(find . \( "${FIND_PRUNE[@]}" \) -prune -o \( \
-    -name '.DS_Store' -o -name 'Thumbs.db' -o -name '*.swp' -o -name '*.bak' \
-    -o -name '.env' -o -name '.env.*' -o -name '*.env' -o -name '*.env.*' \
-  \) -print)"
-  [[ -z "$junk" ]] || { printf 'Disallowed junk/env files found:\n%s\n' "$junk" >&2; return 1; }
+files_nul, subs_file = sys.argv[1], sys.argv[2]
+with open(subs_file, encoding="utf-8") as f:
+    submodules = {line.strip() for line in f if line.strip()}
 
-  overrides="$(find . \( "${FIND_PRUNE[@]}" \) -prune -o \( \
-    -name '.gitleaks.toml' -o -name '.gitleaksignore' -o -name 'gitleaks.toml' \
-  \) -print)"
-  [[ -z "$overrides" ]] || { printf 'Disallowed gitleaks override files:\n%s\n' "$overrides" >&2; return 1; }
+prune_top = {".git"} | submodules
+links, junk, overrides = [], [], []
+junk_pats = (".DS_Store", "Thumbs.db", "*.swp", "*.bak", ".env", ".env.*", "*.env", "*.env.*")
+override_names = {".gitleaks.toml", ".gitleaksignore", "gitleaks.toml"}
 
-  local files_nul="$CI_WORK/files.nul"
-  collect_superproject_files "$files_nul"
+for root, dirs, files in os.walk(".", followlinks=False):
+    rel_root = "" if root == "." else root[2:]
+    kept = []
+    for d in dirs:
+        rel_d = f"{rel_root}/{d}" if rel_root else d
+        full_d = os.path.join(root, d)
+        if os.path.islink(full_d):
+            if rel_d not in prune_top:
+                links.append("./" + rel_d)
+            continue
+        if rel_d in prune_top:
+            continue
+        kept.append(d)
+    dirs[:] = kept
 
-  local allow_needle="gitleaks"":allow"
-  local aur_cli_re='(^|[^[:alnum:]_])([y]ay|[p]aru|[m]akepkg|[a]ur\.archlinux\.org)([^[:alnum:]_]|$)'
-  local pkgbuild_re='(^|[^[:alnum:]_])[P]KGBUILD([^[:alnum:]_]|$)'
-  local path_re='([/]Users[/]|[/]home[/])[A-Za-z0-9._-]+'
-  local rel bad=0
+    for name in files:
+        rel_f = f"{rel_root}/{name}" if rel_root else name
+        full_f = os.path.join(root, name)
+        if os.path.islink(full_f):
+            links.append("./" + rel_f)
+        if any(fnmatch.fnmatchcase(name, pat) for pat in junk_pats):
+            junk.append("./" + rel_f)
+        if name in override_names:
+            overrides.append("./" + rel_f)
 
-  while IFS= read -r -d '' rel; do
-    [[ -f "$rel" && ! -L "$rel" ]] || continue
-    if grep -qF -- "$allow_needle" "$rel"; then
-      printf 'Disallowed inline gitleaks allow marker in: %s\n' "$rel" >&2
-      bad=1
-    fi
-    if grep -Eq -- "$aur_cli_re" "$rel"; then
-      printf 'Disallowed AUR CLI helper reference in: %s\n' "$rel" >&2
-      bad=1
-    fi
-    if [[ "$rel" == "Makefile" || "$rel" == scripts/* || "$rel" == *.sh ]]; then
-      if grep -Eq -- "$pkgbuild_re" "$rel"; then
-        printf 'Disallowed packaging-helper reference in build/script file: %s\n' "$rel" >&2
-        bad=1
-      fi
-    fi
-    if grep -Eq -- "$path_re" "$rel"; then
-      printf 'Disallowed hardcoded workstation path in: %s\n' "$rel" >&2
-      bad=1
-    fi
-  done < "$files_nul"
+if links:
+    sys.stderr.write("Symlinks forbidden in superproject:\n" + "\n".join(sorted(links)) + "\n")
+    sys.exit(1)
+if junk:
+    sys.stderr.write("Disallowed junk/env files found:\n" + "\n".join(sorted(junk)) + "\n")
+    sys.exit(1)
+if overrides:
+    sys.stderr.write("Disallowed gitleaks override files:\n" + "\n".join(sorted(overrides)) + "\n")
+    sys.exit(1)
 
-  (( bad == 0 )) || return 1
+allow_needle = "gitleaks" + ":allow"
+aur_cli_re = re.compile(r"(^|[^A-Za-z0-9_])([y]ay|[p]aru|[m]akepkg|[a]ur\.archlinux\.org)([^A-Za-z0-9_]|$)")
+pkgbuild_re = re.compile(r"(^|[^A-Za-z0-9_])[P]KGBUILD([^A-Za-z0-9_]|$)")
+path_re = re.compile(r"([/]Users[/]|[/]home[/])[A-Za-z0-9._-]+")
+
+with open(files_nul, "rb") as f:
+    rel_files = [os.fsdecode(p) for p in f.read().split(b"\0") if p]
+
+bad = 0
+for rel in rel_files:
+    if not os.path.isfile(rel) or os.path.islink(rel):
+        continue
+    with open(rel, "r", encoding="utf-8", errors="ignore") as fh:
+        text = fh.read()
+    if allow_needle in text:
+        sys.stderr.write(f"Disallowed inline gitleaks allow marker in: {rel}\n")
+        bad = 1
+    if aur_cli_re.search(text):
+        sys.stderr.write(f"Disallowed AUR CLI helper reference in: {rel}\n")
+        bad = 1
+    if rel == "Makefile" or rel.startswith("scripts/") or rel.endswith(".sh"):
+        if pkgbuild_re.search(text):
+            sys.stderr.write(f"Disallowed packaging-helper reference in build/script file: {rel}\n")
+            bad = 1
+    if path_re.search(text):
+        sys.stderr.write(f"Disallowed hardcoded workstation path in: {rel}\n")
+        bad = 1
+
+if bad:
+    sys.exit(1)
+PY
   printf 'Standing-rules hygiene clean across superproject (submodules pruned: %s).\n' "${SUBMODULE_PATHS[*]:-none}"
 }
 run_stage "standing-rules & hygiene" stage_hygiene
 
 stage_bash_syntax() {
-  local files_nul="$CI_WORK/files.nul"
-  collect_superproject_files "$files_nul"
   local -a sh_files=()
   local rel first
   while IFS= read -r -d '' rel; do
@@ -281,7 +308,7 @@ stage_bash_syntax() {
         sh_files+=("$rel")
       fi
     fi
-  done < "$files_nul"
+  done < "$SUPERPROJECT_FILES_NUL"
 
   (( ${#sh_files[@]} > 0 )) || die "No shell scripts found"
   local f
@@ -303,19 +330,19 @@ run_stage "bash syntax checks" stage_bash_syntax
 
 stage_makefile() {
   [[ -f Makefile && ! -L Makefile ]] || die "Makefile missing or symlink"
-  local t
-  for t in target help build-m1n1 build-installer release; do
-    printf 'make -n %s\n' "$t"
-    make -n "$t" >/dev/null
-  done
+  printf 'make -n target help build-m1n1 build-installer release\n'
+  make -n target help build-m1n1 build-installer release >/dev/null
   printf 'Makefile dry-parse verified across 5 targets (zero submodule mutation).\n'
 }
 run_stage "Makefile offline dry-parse check" stage_makefile
 
 stage_gitmodules() {
   [[ -f .gitmodules && ! -L .gitmodules ]] || die ".gitmodules missing or symlink"
-  python3 -B - <<'PY'
-import os, re, subprocess, sys
+  python3 -B - "$SUBMODULE_PATHS_FILE" <<'PY'
+import re, subprocess, sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    gitlink_paths = {line.strip() for line in f if line.strip()}
 
 cfg_lines = subprocess.check_output(
     ["git", "config", "--file", ".gitmodules", "--list"], text=True
@@ -349,15 +376,6 @@ for name, fields in sorted(by_name.items()):
         sys.exit(1)
     declared_paths.add(path)
 
-stage_out = subprocess.check_output(["git", "ls-files", "-z", "--stage"])
-gitlink_paths = set()
-for rec in stage_out.split(b"\0"):
-    if not rec:
-        continue
-    meta, _, path = rec.partition(b"\t")
-    if meta.startswith(b"160000 "):
-        gitlink_paths.add(os.fsdecode(path))
-
 if declared_paths != gitlink_paths:
     sys.stderr.write(
         f".gitmodules paths {sorted(declared_paths)} != 160000 gitlinks {sorted(gitlink_paths)}\n"
@@ -370,29 +388,15 @@ PY
 run_stage ".gitmodules & gitlink integrity" stage_gitmodules
 
 stage_markdown_links() {
-  python3 -B - <<'PY'
-import os, pathlib, re, subprocess, sys
+  python3 -B - "$SUPERPROJECT_FILES_NUL" <<'PY'
+import os, pathlib, re, sys
 
 repo = pathlib.Path.cwd().resolve()
-stage_out = subprocess.check_output(["git", "ls-files", "-z", "--stage"])
-gitlinks = set()
-for rec in stage_out.split(b"\0"):
-    if not rec:
-        continue
-    meta, _, path = rec.partition(b"\t")
-    if meta.startswith(b"160000 "):
-        gitlinks.add(os.fsdecode(path))
-
-raw = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-md_files = []
-for item in raw.split(b"\0"):
-    if not item:
-        continue
-    rel = os.fsdecode(item)
-    if rel in gitlinks or any(rel.startswith(g + "/") for g in gitlinks):
-        continue
-    if rel.endswith(".md") and os.path.isfile(rel) and not os.path.islink(rel):
-        md_files.append(rel)
+with open(sys.argv[1], "rb") as f:
+    md_files = [
+        os.fsdecode(p) for p in f.read().split(b"\0")
+        if p and os.fsdecode(p).endswith(".md")
+    ]
 
 link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 broken = []
@@ -445,16 +449,25 @@ stage_gitleaks() {
   env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
     gitleaks git --redact --no-banner --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
 
-  local files_nul="$CI_WORK/files.nul"
-  collect_superproject_files "$files_nul"
-  local copied=0 rel parent
-  while IFS= read -r -d '' rel; do
-    [[ -f "$rel" && ! -L "$rel" ]] || continue
-    parent="$(dirname -- "$rel")"
-    mkdir -p -- "$CI_WORK/wt-scan/$parent"
-    cp -P -- "./$rel" "$CI_WORK/wt-scan/$rel"
-    copied=$((copied + 1))
-  done < "$files_nul"
+  local copied
+  copied="$(python3 -B - "$SUPERPROJECT_FILES_NUL" "$CI_WORK/wt-scan" <<'PY'
+import os, shutil, sys
+
+files_nul, dst_root = sys.argv[1], sys.argv[2]
+with open(files_nul, "rb") as f:
+    rel_files = [os.fsdecode(p) for p in f.read().split(b"\0") if p]
+
+copied = 0
+for rel in rel_files:
+    if not os.path.isfile(rel) or os.path.islink(rel):
+        continue
+    dst = os.path.join(dst_root, rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copyfile(rel, dst)
+    copied += 1
+print(copied)
+PY
+)"
   (( copied > 0 )) || die "No superproject files staged for gitleaks dir scan"
 
   printf 'gitleaks dir scan (%d superproject files, submodules excluded, redacted)...\n' "$copied"
